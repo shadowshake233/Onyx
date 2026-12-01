@@ -10,18 +10,62 @@ local function validDiscordId(value)
     local id = tostring(value or ""):match("^%s*(%d+)%s*$")
     if id and #id >= 17 and #id <= 20 then return id end
 end
-local function postDiscord(payload)
-    local endpoint = url:match("^%s*(.-)%s*$")
-    if not endpoint:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$") then
-        return false, "Enter a valid Discord webhook URL."
+-- All Discord POSTs (including tests) share one rate-limit gate.
+local discordBusy, nextDiscordPost = false, 0
+local webhookGeneration = 0
+local clearWebhookQueue
+local function postDiscord(payload, stillValid)
+    local endpoint = tostring(url or ""):match("^%s*(.-)%s*$")
+    if endpoint == "" or endpoint == "YOUR_DISCORD_WEBHOOK_URL_HERE" then
+        return false, "Set your webhook URL first."
     end
-    local ok, response = pcall(function()
-        return request({Url=endpoint, Method="POST", Headers={["Content-Type"]="application/json"}, Body=game:GetService("HttpService"):JSONEncode(payload)})
+    local function active()
+        return alive and url == endpoint and (not stillValid or stillValid())
+    end
+    while active() and discordBusy do task.wait(0.1) end
+    if not active() then return false, "Cancelled." end
+    discordBusy = true
+    local ok, delivered, reason = pcall(function()
+        local hs = game:GetService("HttpService")
+        local body = hs:JSONEncode(payload)
+        for attempt = 1, 4 do
+            while active() and time() < nextDiscordPost do
+                task.wait(math.min(0.25, nextDiscordPost - time()))
+            end
+            if not active() then return false, "Cancelled." end
+            local requestOk, response = pcall(function()
+                return request({Url=endpoint, Method="POST", Headers={["Content-Type"]="application/json"}, Body=body})
+            end)
+            nextDiscordPost = time() + 1.1
+            if not requestOk then return false, "HTTP request failed." end
+            local status = type(response) == "table" and tonumber(response.StatusCode or response.Status) or nil
+            if status and status >= 200 and status < 300 then return true end
+            if status ~= 429 then
+                if status then return false, "Discord returned HTTP " .. tostring(status) end
+                return false, "Request returned no HTTP status; check Discord."
+            end
+            local retryAfter = 0
+            if type(response.Headers) == "table" then
+                for key, value in pairs(response.Headers) do
+                    if tostring(key):lower() == "retry-after" or tostring(key):lower() == "x-ratelimit-reset-after" then
+                        retryAfter = math.max(retryAfter, tonumber(value) or 0)
+                    end
+                end
+            end
+            if type(response.Body) == "string" then
+                local decoded, data = pcall(function() return hs:JSONDecode(response.Body) end)
+                if decoded and type(data) == "table" then
+                    retryAfter = math.max(retryAfter, tonumber(data.retry_after) or 0)
+                end
+            end
+            if retryAfter <= 0 then retryAfter = 2 ^ attempt end
+            nextDiscordPost = math.max(nextDiscordPost, time() + retryAfter + 0.15)
+        end
+        return false, "Discord rate limited the webhook after 4 attempts."
     end)
-    if not ok then return false, "HTTP request failed." end
-    local status = response and tonumber(response.StatusCode)
-    if status and status >= 200 and status < 300 then return true end
-    return false, "Discord returned HTTP " .. tostring(status or "unknown")
+    discordBusy = false
+    if not ok then return false, "Webhook processing failed." end
+    return delivered, reason
 end
 local allowed = {Common=false, Unique=false, Rare=false, Epic=false, Legendary=true, Secret=true}
 local connections = {}
@@ -281,7 +325,7 @@ local function toInt(c3)
 	return (r * 65536) + (g * 256) + b
 end
 
-local function getThumb(pet)
+local function fetchThumb(pet)
 	local raw = run2(imgSvc, pet)
 
 	if raw then
@@ -303,28 +347,77 @@ local function getThumb(pet)
 	return nil
 end
 
-local function sendHook(egg, pet, shiny)
-	if not alive or not notifyEnabled then return end
-	if url == "" or url == "YOUR_DISCORD_WEBHOOK_URL_HERE" then
-		warn("[Webhook] Set your webhook url!")
-		return
-	end
+-- Bounded thumbnail URL cache; failed lookups are cached briefly too.
+local thumbnailCache, thumbnailOrder = {}, {}
+local function getThumb(pet)
+    local now = time()
+    local entry = thumbnailCache[pet]
+    if entry and entry.expires > now then return entry.url end
+    local ok, image = pcall(fetchThumb, pet)
+    if not ok or type(image) ~= "string" then image = nil end
+    if not entry then
+        if #thumbnailOrder >= 500 then
+            thumbnailCache[table.remove(thumbnailOrder, 1)] = nil
+        end
+        table.insert(thumbnailOrder, pet)
+    end
+    thumbnailCache[pet] = {url=image, expires=time() + (image and 1800 or 30)}
+    return image
+end
 
-	local isCrate = typeof(egg) == "string" and egg:find("Crate") ~= nil
-	local mod = isCrate and hats or pets
-	local clean = pet:gsub("^Mythic ", "")
-	local info = mod[pet] or mod[clean] or {}
-	local buffs = info.Buffs or {}
+local normalQueue, secretQueue = {}, {}
+local queueLimit, normalLimit, batchLimit = 500, 400, 5
+local dropped, lastDropWarning = 0, -math.huge
+local function noteDrop()
+    dropped += 1
+    if time() - lastDropWarning >= 10 then
+        warn("[Onyx Webhook] Queue full; dropped " .. dropped .. " pending notification(s).")
+        dropped, lastDropWarning = 0, time()
+    end
+end
+clearWebhookQueue = function()
+    webhookGeneration += 1
+    table.clear(normalQueue)
+    table.clear(secretQueue)
+    dropped = 0
+end
 
-	local baseRar = info.Rarity or "Unknown"
-    local secret = baseRar == "Secret" or run2(eggSvc.IsSecretItem, eggSvc, pet)
-        or run2(eggSvc.IsSecretItem, eggSvc, clean)
+-- Classify/filter before queueing; never perform HTTP in the hatch event.
+local function enqueue(egg, pet, shiny)
+    if not alive or not notifyEnabled or url == "" or type(pet) ~= "string" then return end
+    local generation = webhookGeneration
+    local isCrate = typeof(egg) == "string" and egg:find("Crate") ~= nil
+    local mod = isCrate and hats or pets
+    local clean = pet:gsub("^Mythic ", "")
+    local info = (mod and (mod[pet] or mod[clean])) or {}
+    local baseRar = info.Rarity or "Unknown"
+    local secret = baseRar == "Secret" or (eggSvc and (
+        run2(eggSvc.IsSecretItem, eggSvc, pet) or run2(eggSvc.IsSecretItem, eggSvc, clean)))
     local rar = secret and "Secret" or baseRar
+    local priority = secret and not isCrate
+    if not allRar and not allowed[rar] and not (priority and validDiscordId(secretMentionId)) then return end
+    if not alive or not notifyEnabled or generation ~= webhookGeneration then return end
+    local job = {egg=egg, pet=pet, shiny=shiny, clean=clean, info=info, rar=rar,
+        secret=secret, priority=priority, queuedAt=time()}
+    if priority then
+        if #normalQueue + #secretQueue >= queueLimit then
+            if #normalQueue > 0 then table.remove(normalQueue, 1); noteDrop()
+            else noteDrop(); return end
+        end
+        table.insert(secretQueue, job)
+    else
+        if #normalQueue >= normalLimit or #normalQueue + #secretQueue >= queueLimit then
+            if #normalQueue > 0 then table.remove(normalQueue, 1); noteDrop()
+            else noteDrop(); return end
+        end
+        table.insert(normalQueue, job)
+    end
+end
 
-	if not allRar and not allowed[rar] and not (secret and not isCrate and validDiscordId(secretMentionId)) then
-		return
-	end
-
+local function buildEmbed(job)
+    local egg, pet, shiny, clean = job.egg, job.pet, job.shiny, job.clean
+    local rar, secret = job.rar, job.secret
+    local buffs = job.info.Buffs or {}
 	local name = (shiny and "Shiny " or "") .. pet
 	local odds = getOdds(egg, pet)
 	local title = odds
@@ -361,30 +454,68 @@ local function sendHook(egg, pet, shiny)
 		emb.thumbnail = { url = thumb }
 	end
 
-    local payload = {embeds={emb}, allowed_mentions={parse={}}}
-    local id = secret and not isCrate and validDiscordId(secretMentionId)
-    if id then
-        payload.content = "<@" .. id .. ">"
-        payload.allowed_mentions = {parse={}, users={id}}
-    end
-    local ok, reason = postDiscord(payload)
-    if not ok then warn("[Onyx Webhook] " .. reason) end
+    return emb
 end
 
-return net.OnClientEvent:Connect(function(job, egg, res, _, shiny)
-	if not alive or not notifyEnabled or job ~= "OpenEgg" then
-		return
-	end
+-- One worker, rather than a spawned HTTP task for every hatch.
+task.spawn(function()
+    while alive do
+        if not notifyEnabled or url == "" then
+            if #normalQueue > 0 or #secretQueue > 0 then clearWebhookQueue() end
+            task.wait(0.2)
+        elseif #secretQueue == 0 and (#normalQueue == 0 or
+            (#normalQueue < batchLimit and time() - normalQueue[1].queuedAt < 0.6)) then
+            task.wait(0.1)
+        else
+            local generation = webhookGeneration
+            local priority = #secretQueue > 0
+            local jobs = {}
+            if priority then
+                jobs[1] = table.remove(secretQueue, 1)
+            else
+                for i = 1, math.min(batchLimit, #normalQueue) do
+                    jobs[i] = table.remove(normalQueue, 1)
+                end
+            end
+            local function current()
+                return alive and notifyEnabled and generation == webhookGeneration
+            end
+            local payload = {embeds={}}
+            for _, job in ipairs(jobs) do
+                if not current() then break end
+                local ok, embed = pcall(buildEmbed, job)
+                if ok and embed then
+                    table.insert(payload.embeds, embed)
+                else
+                    warn("[Onyx Webhook] Could not build a hatch notification.")
+                end
+            end
+            if current() and #payload.embeds > 0 then
+                local id = priority and validDiscordId(secretMentionId)
+                if id then
+                    payload.content = "<@" .. id .. ">"
+                    payload.allowed_mentions = {users={id}}
+                end
+                local ok, reason = postDiscord(payload, current)
+                if not ok and reason ~= "Cancelled." then warn("[Onyx Webhook] " .. reason) end
+            end
+        end
+    end
+    table.clear(normalQueue)
+    table.clear(secretQueue)
+    table.clear(thumbnailCache)
+    table.clear(thumbnailOrder)
+end)
 
-	if typeof(res) == "string" then
-		task.spawn(sendHook, egg, res, shiny == true)
-	elseif typeof(res) == "table" then
-		for _, v in ipairs(res) do
-			if type(v) == "table" then
-				task.spawn(sendHook, egg, v[1], v[3] == true)
-			end
-		end
-	end
+return net.OnClientEvent:Connect(function(job, egg, res, _, shiny)
+    if not alive or not notifyEnabled or job ~= "OpenEgg" then return end
+    if typeof(res) == "string" then
+        pcall(enqueue, egg, res, shiny == true)
+    elseif typeof(res) == "table" then
+        for _, v in ipairs(res) do
+            if type(v) == "table" then pcall(enqueue, egg, v[1], v[3] == true) end
+        end
+    end
 end)
 end
 
@@ -612,7 +743,11 @@ Perf:AddButton({Text="Apply optimisations", Func=function()
     optimized=true
     safely(applyOptimisations)
 end})
-Notify:AddInput("Webhook", {Text="Discord webhook URL", Default="", Finished=true, Callback=function(v) url=v end})
+Notify:AddInput("Webhook", {Text="Discord webhook URL", Default="", Finished=false, Callback=function(v)
+    local newUrl = tostring(v or ""):match("^%s*(.-)%s*$")
+    if newUrl ~= url and clearWebhookQueue then clearWebhookQueue() end
+    url = newUrl
+end})
 Notify:AddInput("SecretMentionUserId", {Text="Secret ping Discord user ID", Default="", Finished=true, Callback=function(v)
     secretMentionId = v or ""
     if secretMentionId ~= "" and not validDiscordId(secretMentionId) then
@@ -625,7 +760,7 @@ Notify:AddButton({Text="Test webhook", Func=function()
     if testingWebhook then return end
     testingWebhook = true
     task.spawn(function()
-        local ok, reason = postDiscord({content="Onyx webhook test — connection successful.", allowed_mentions={parse={}}})
+        local ok, reason = postDiscord({content="Onyx webhook test — connection successful."})
         testingWebhook = false
         if alive then Library:Notify(ok and "Test webhook sent successfully!" or ("Test failed: " .. reason), 5) end
     end)
@@ -642,6 +777,7 @@ Notify:AddToggle("NotifierEnabled", {Text="Enable webhook", Default=false, Callb
         notifierConnection=result
     end
     notifyEnabled=v
+    if not v and clearWebhookQueue then clearWebhookQueue() end
 end})
 local SettingsTab = Window:AddTab("Settings", "settings")
 local Settings = SettingsTab:AddLeftGroupbox("Interface")
