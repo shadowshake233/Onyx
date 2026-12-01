@@ -1,4 +1,3 @@
--- Combined Obsidian interface. Remote library API has not been live verified.
 local Library = loadstring(game:HttpGet("https://raw.githubusercontent.com/deividcomsono/Obsidian/main/Library.lua"))()
 local Window = Library:CreateWindow({Title = "Onyx", Footer = "Farm / Optimisations / Statistics / Webhook", AutoShow = true})
 local alive = true
@@ -435,7 +434,6 @@ local function buildEmbed(job)
 		string.format("🥚 Rarity: **%s**", rar);
 		string.format("🟣 Bubbles: **x%s**", tostring(bub));
 		string.format("💎 Gems: **x%s**", tostring(gem));
-		string.format("🍬 Candy: **x%s**", tostring(cnd));
 		string.format("🪙 Coins: **x%s**", tostring(coin));
 	}
 
