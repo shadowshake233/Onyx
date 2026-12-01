@@ -5,6 +5,24 @@ local alive = true
 local enabled, egg, triple, noAnim = false, "Spikey Egg", false, true
 local fpsCap, hideOthersPets, hideOthersChars, lowMaterials = 30, true, true, true
 local notifyEnabled, url, allRar = false, "", false
+local secretMentionId = ""
+local function validDiscordId(value)
+    local id = tostring(value or ""):match("^%s*(%d+)%s*$")
+    if id and #id >= 17 and #id <= 20 then return id end
+end
+local function postDiscord(payload)
+    local endpoint = url:match("^%s*(.-)%s*$")
+    if not endpoint:match("^https://discord%.com/api/webhooks/%d+/[%w_%-]+$") then
+        return false, "Enter a valid Discord webhook URL."
+    end
+    local ok, response = pcall(function()
+        return request({Url=endpoint, Method="POST", Headers={["Content-Type"]="application/json"}, Body=game:GetService("HttpService"):JSONEncode(payload)})
+    end)
+    if not ok then return false, "HTTP request failed." end
+    local status = response and tonumber(response.StatusCode)
+    if status and status >= 200 and status < 300 then return true end
+    return false, "Discord returned HTTP " .. tostring(status or "unknown")
+end
 local allowed = {Common=false, Unique=false, Rare=false, Epic=false, Legendary=true, Secret=true}
 local connections = {}
 local function track(c) table.insert(connections,c); return c end
@@ -298,11 +316,12 @@ local function sendHook(egg, pet, shiny)
 	local info = mod[pet] or mod[clean] or {}
 	local buffs = info.Buffs or {}
 
-	local secret = run2(eggSvc.IsSecretItem, eggSvc, pet)
 	local baseRar = info.Rarity or "Unknown"
-	local rar = secret and "Secret" or baseRar
+    local secret = baseRar == "Secret" or run2(eggSvc.IsSecretItem, eggSvc, pet)
+        or run2(eggSvc.IsSecretItem, eggSvc, clean)
+    local rar = secret and "Secret" or baseRar
 
-	if not allRar and not allowed[rar] then
+	if not allRar and not allowed[rar] and not (secret and not isCrate and validDiscordId(secretMentionId)) then
 		return
 	end
 
@@ -329,7 +348,8 @@ local function sendHook(egg, pet, shiny)
 
 	local rarCol = colSvc and colSvc.Colors and colSvc.Colors[rar]
 	local col = secret and 9699539 or toInt(rarCol)
-	local thumb = getThumb(clean)
+	local thumbOk, thumb = pcall(getThumb, clean)
+    if not thumbOk then thumb = nil end
 
 	local emb = {
 		title = title;
@@ -341,16 +361,14 @@ local function sendHook(egg, pet, shiny)
 		emb.thumbnail = { url = thumb }
 	end
 
-	request({
-		Url = url;
-		Method = "POST";
-		Headers = {
-			["Content-Type"] = "application/json";
-		};
-		Body = hs:JSONEncode({
-			embeds = { emb };
-		});
-	})
+    local payload = {embeds={emb}, allowed_mentions={parse={}}}
+    local id = secret and not isCrate and validDiscordId(secretMentionId)
+    if id then
+        payload.content = "<@" .. id .. ">"
+        payload.allowed_mentions = {parse={}, users={id}}
+    end
+    local ok, reason = postDiscord(payload)
+    if not ok then warn("[Onyx Webhook] " .. reason) end
 end
 
 return net.OnClientEvent:Connect(function(job, egg, res, _, shiny)
@@ -400,7 +418,7 @@ local eggNames = getEggNames()
 if not table.find(eggNames, egg) then egg = eggNames[1] or "" end
 local EggDropdown = Hatch:AddDropdown("EggName", {
     Text = "Select egg", Values = eggNames, Default = table.find(eggNames, egg),
-    Multi = false, AllowNull = true,
+    Multi = false, AllowNull = true, Searchable = true,
     Callback = function(v) egg = v or "" end
 })
 Hatch:AddButton({Text = "Refresh eggs", Func = function()
@@ -595,6 +613,23 @@ Perf:AddButton({Text="Apply optimisations", Func=function()
     safely(applyOptimisations)
 end})
 Notify:AddInput("Webhook", {Text="Discord webhook URL", Default="", Finished=true, Callback=function(v) url=v end})
+Notify:AddInput("SecretMentionUserId", {Text="Secret ping Discord user ID", Default="", Finished=true, Callback=function(v)
+    secretMentionId = v or ""
+    if secretMentionId ~= "" and not validDiscordId(secretMentionId) then
+        Library:Notify("Enter a numeric Discord user ID (17–20 digits).", 5)
+    end
+end})
+Notify:AddLabel("Secret hatches of any variant mention this user. Leave blank to disable mentions.", true)
+local testingWebhook = false
+Notify:AddButton({Text="Test webhook", Func=function()
+    if testingWebhook then return end
+    testingWebhook = true
+    task.spawn(function()
+        local ok, reason = postDiscord({content="Onyx webhook test — connection successful.", allowed_mentions={parse={}}})
+        testingWebhook = false
+        if alive then Library:Notify(ok and "Test webhook sent successfully!" or ("Test failed: " .. reason), 5) end
+    end)
+end})
 Notify:AddToggle("AllRarities", {Text="All rarities", Default=false, Callback=function(v) allRar=v end})
 for _, rarity in ipairs({"Common","Unique","Rare","Epic","Legendary","Secret"}) do
     local key=rarity
